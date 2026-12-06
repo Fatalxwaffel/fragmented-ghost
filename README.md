@@ -1,31 +1,23 @@
-# Fragmented Ghost — App Hub
+# Fragmented Ghost
 
-Static site for [fragmentedghost.com](https://fragmentedghost.com): experimental audio tools, simulations, visual worlds, and Android releases.
+Static site for [fragmentedghost.com](https://fragmentedghost.com), with audio tools, simulations, and Android downloads.
 
-## Local
+## Edit and preview
 
-Open `index.html` in a browser, or:
+Edit project descriptions and links in `scripts/projects.mjs`, page templates in `scripts/build-hub.mjs`, or shared styles in `assets/site.css`. Regenerate and serve from the repository root:
 
-```bash
-npx --yes serve .
+```sh
+node scripts/build-hub.mjs
+python -m http.server 8000
 ```
+
+The generator writes the homepage, directory pages, and project detail pages as static HTML. The web apps have separate entry points under `apps/`.
 
 ## Deploy
 
-Import this repo in Vercel (or Cloudflare Pages / GitHub Pages) and set the production domain to `fragmentedghost.com`.
+Vercel publishes the production site from `main`. Commit the regenerated HTML alongside any template or catalog changes.
 
-## Notes
-
-- App catalog and social links live in the `SITE_CONFIG` / `APPS` blocks inside `index.html`.
-- GhostPhase web preview: `apps/ghostphase/`
-- Spectral Studio source: `projects/spectral-studio/` (builds into `apps/spectral-studio/`)
-- Preview APK: `downloads/ghostphase-3d.apk`
-- Card / hero art: `assets/`
-- No paid subscriptions on this site.
-
-## Sections
-
-- `#apps` — catalog
-- `#store` — Downloads (APKs)
-- `#roadmap` — upcoming work
-- `#about` — studio notes
+- `/apps/` lists simulations, worlds, and interactive tools.
+- `/audio/` lists GhostPhase 3D and Spectral Studio.
+- `/downloads/` lists the Android release files.
+- `projects/aurelia-city/` and `projects/spectral-studio/` contain source for their respective browser builds.

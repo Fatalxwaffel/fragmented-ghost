@@ -1,6 +1,6 @@
 AURELIA LIVING CITY — DEBUG APK
 
-1. Extract Aurelia-Living-City-Android-Debug.apk from this ZIP.
+1. Download the Aurelia Living City APK from Fragmented Ghost.
 2. Open the APK on your Android phone.
 3. If prompted, allow your browser or file manager to install unknown apps.
 4. Tap Install, then Open.
