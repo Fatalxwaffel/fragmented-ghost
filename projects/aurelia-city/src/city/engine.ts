@@ -1,8 +1,14 @@
-export const GRID_SIZE = 56;
+import { LegacyMap,oldPoint,legacyRiver } from "./legacy";
+export const GRID_SIZE = 88;
 export const GRID_MID = Math.floor(GRID_SIZE / 2);
 export const CELL_SIZE = 3.2;
 export const CITY_SAVE_KEY = "aurelia-living-city-3d-v1";
-const MAX_CITY_BUILDINGS = 180;
+const METROPOLIS_MILESTONE = 180;
+const DISTRICT_PARCEL_LIMIT = 620;
+const DISTRICT_BUILD_START = 76;
+
+
+
 
 export type Terrain = "water" | "shore" | "land";
 export type CellKind = "empty" | "road" | "building" | "service" | "construction" | "park";
@@ -45,7 +51,17 @@ export type TaskType =
   | "recycling-run"
   | "transit-run";
 
+
+export function mapPoint(x:number,z:number,_seed:number){return {x,z};}
+export function frontage(c:Cell,_engine:CityEngine){
+  return {x:c.x,z:c.z,yaw:c.yaw??0,scale:c.fit??.87,walk:c.walk??0};
+}
+export type Junction = { center: number; dx: number; dz: number };
+export type Route = { junction?: Junction; second?: Junction; connector?: string; highway: boolean; nodes: Cell[]; points: PathPoint[]; open: boolean };
 export type Cell = {
+  yaw?:number; fit?:number; walk?:number; access?:string; links?:string[]; reserve?:boolean;
+  route?: number;
+  bridge?: boolean;
   id: string;
   x: number;
   z: number;
@@ -67,9 +83,14 @@ export type Cell = {
   name: string;
 };
 
-export type PathPoint = { x: number; z: number };
+export type PathPoint = { x:number; z:number; y?:number; fast?:boolean; ramp?:boolean; };
+export type Ramp = { from:string;to:string;path:PathPoint[]; cost:number };
+export type Stop = "home"|"work"|"shop";
+export type Life = { place:string; shop:string; start:number; end:number; stage:Stop; goal?:Stop; next:number; trips:number; color:number; heading:number; height:number; travel:number; arrived:number; };
+
 
 export type NPC = {
+  life?:Life;
   id: string;
   name: string;
   role: NPCRole;
@@ -127,6 +148,7 @@ export type CitySnapshot = {
   capacity: number;
   jobs: number;
   buildings: number;
+  developedParcels: number;
   services: number;
   roads: number;
   npcs: number;
@@ -215,8 +237,6 @@ function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
 }
 
-function cellId(x: number, z: number) { return `${x}:${z}`; }
-
 function taskRoles(type: TaskType): NPCRole[] {
   const roles: Record<TaskType, NPCRole[]> = {
     roadwork: ["builder"],
@@ -235,10 +255,12 @@ function taskRoles(type: TaskType): NPCRole[] {
   return roles[type];
 }
 
+const dist=(a:PathPoint,b:PathPoint)=>Math.hypot(a.x-b.x,a.z-b.z);
+const near=(a:PathPoint,b:PathPoint,d:number)=>(a.x-b.x)**2+(a.z-b.z)**2<d*d;
 export class CityEngine {
   seed: number;
   rng: RNG;
-  grid: Cell[][] = [];
+  parcels:Cell[]=[];
   npcs: NPC[] = [];
   tasks: Task[] = [];
   events: CityEvent[] = [];
@@ -255,8 +277,6 @@ export class CityEngine {
   eventId = 0;
   taskId = 0;
   npcId = 0;
-  private roadCacheVersion = -1;
-  private roadCache: Cell[] = [];
   private metricsCache: { key: string; value: CitySnapshot } | null = null;
   incident: { type: "none" | "fire" | "medical" | "outage"; cellId: string | null; label: string } = {
     type: "none",
@@ -264,165 +284,235 @@ export class CityEngine {
     label: "No active incident",
   };
 
-  constructor(seed = 843221) {
-    this.seed = seed;
-    this.rng = new RNG(seed);
-    this.reset(seed);
+  routes:Route[]=[];
+  ramps:Ramp[]=[];
+  staff:NPC[]=[];
+  regional=true;
+  coast=[0,0,0,1];
+  private bearing=0;
+  private phase=0;
+  private oldRiver?:(x:number,z:number)=>number;
+  private sites=new Map<string,Cell>();
+  private streets:Cell[]=[];
+  private number=0;
+  private homes:Cell[]=[];
+  private jobs:Cell[]=[];
+  private shops:Cell[]=[];
+  private byOrigin=new Map<string,Map<string,string>>();
+  private corridors:PathPoint[][]=[];
+  private arrivalQueue=new Map<string,number>();
+  private randomClock=0;
+  roadRevision=0;
+  constructor(seed=843221){
+    this.seed=seed;this.rng=new RNG(seed);this.reset(seed);
   }
-
-  reset(seed = this.seed + 7919) {
-    this.seed = seed;
-    this.rng = new RNG(seed);
-    this.grid = [];
-    this.npcs = [];
-    this.tasks = [];
-    this.events = [];
-    this.cycle = 0;
-    this.day = 1;
-    this.minute = 7 * 60 + 30;
-    this.population = 8;
-    this.directive = "balanced";
-    this.paused = false;
-    this.speed = 1;
-    this.accumulator = 0;
-    this.eventId = 0;
-    this.taskId = 0;
-    this.npcId = 0;
-    this.roadCacheVersion = -1;
-    this.roadCache = [];
-    this.metricsCache = null;
-    this.incident = { type: "none", cellId: null, label: "No active incident" };
-    this.generateTerrain();
-    this.seedSettlement();
-    this.worldVersion++;
-    this.terrainVersion++;
-    this.addEvent("Aurelia founded with two buildings and a shared road", "amber");
-    this.addEvent("Two builders began surveying utility sites", "sky");
-    this.addEvent("AURA growth planner is online", "mint");
+  private clear(seed:number){
+    this.seed=seed;this.rng=new RNG(seed);this.sites.clear();this.parcels=[];this.streets=[];
+    this.routes=[];this.ramps=[];this.byOrigin.clear();this.arrivalQueue.clear();this.oldRiver=undefined;
+    this.number=this.eventId=this.taskId=this.npcId=this.cycle=this.accumulator=this.randomClock=0;
+    this.staff=[];this.npcs=[];this.events=[];this.tasks=[];this.population=8;this.day=1;
+    this.regional=true;this.homes=[];this.shops=[];this.jobs=[];this.corridors=[];
+    this.minute=450;this.speed=1;this.paused=false;this.directive="balanced";
+    this.metricsCache=null;this.worldVersion++;this.terrainVersion++;this.roadRevision++;
+    this.incident={type:"none",cellId:null,label:"No active incident"};
+    const r=new RNG(seed^0x3d291abc);
+    this.coast=[r.next()*6.28,r.next()*6.28,r.next()*6.28,1];
+    this.phase=r.next()*6.28;this.bearing=r.next()*6.28;
   }
-
-  generateTerrain() {
-    for (let x = 0; x < GRID_SIZE; x++) {
-      const column: Cell[] = [];
-      for (let z = 0; z < GRID_SIZE; z++) {
-        const dx = (x - GRID_MID + 0.5) / (GRID_SIZE * 0.454);
-        const dz = (z - GRID_MID + 0.5) / (GRID_SIZE * 0.414);
-        const noise = Math.sin(x * 1.73 + z * 0.67) * 0.033 + Math.cos(z * 1.31 - x * 0.19) * 0.025;
-        const radius = Math.sqrt(dx * dx + dz * dz);
-        const terrain: Terrain = radius > 1 + noise ? "water" : radius > 0.88 + noise ? "shore" : "land";
-        column.push({
-          id: cellId(x, z), x, z, terrain, kind: "empty", zone: "none", level: 0,
-          targetLevel: 0, progress: 0, health: 100, capacity: 0, jobs: 0, residents: 0,
-          service: null, projectType: null, projectZone: "none", projectService: null,
-          variant: Math.floor(this.rng.next() * 8), name: "Open land",
+  private point(u:number,v:number):PathPoint{
+    const a=this.bearing;
+    return {x:44+u*Math.cos(a)-v*Math.sin(a),z:44+u*Math.sin(a)+v*Math.cos(a)};
+  }
+  riverDistance(x:number,z:number){
+    if(!this.regional)return 99;
+    if(this.oldRiver)return this.oldRiver(x,z);
+    const a=this.bearing,u=(x-44)*Math.cos(a)+(z-44)*Math.sin(a),v=(z-44)*Math.cos(a)-(x-44)*Math.sin(a);
+    return Math.abs(u-10.4-2.2*Math.sin(v*.19+this.phase)-1.1*Math.sin(v*.36-this.phase));
+  }
+  terrainAt(x:number,z:number):Terrain{
+    const dx=(x-43.5)/40,dz=(z-43.5)/37,angle=Math.atan2(dz,dx);
+    const [a,b,c,k]=this.coast;
+    const radius=Math.hypot(dx,dz)-k*(-.08+.105*Math.sin(2*angle+a)+.095*Math.sin(3*angle+b)+.055*Math.sin(5*angle+c));
+    const d=this.riverDistance(x,z);
+    return d<1.7||radius>1?"water":d<2.37||radius>.89?"shore":"land";
+  }
+  private blank(p:PathPoint,id:string,kind:CellKind):Cell{
+    return {x:p.x,z:p.z,id,kind,terrain:this.terrainAt(p.x,p.z),zone:"none",level:0,targetLevel:0,progress:0,health:100,
+      capacity:0,jobs:0,residents:0,service:null,projectType:null,projectZone:"none",projectService:null,
+      variant:Math.floor(this.rng.next()*8),name:"Open land"};
+  }
+  private add(c:Cell){
+    this.sites.set(c.id,c);this.parcels.push(c);
+    if(c.kind==="road"){this.streets.push(c);c.links??=[];}
+    return c;
+  }
+  cellById(id:string|null|undefined){return id?this.sites.get(id)??null:null;}
+  cell(x:number,z:number){return this.parcels.find(c=>c.x===x&&c.z===z)??null;}
+  neighbors(c:Cell){return (c.links??(c.access?[c.access]:[])).map(id=>this.sites.get(id)!).filter(Boolean);}
+  roadCells(){return this.streets;}
+  reservedRoadTargets(){return new Set<string>();}
+  nearestRoad(p:(PathPoint & {access?:string;kind?:string})|null){
+    if(!p)return null;
+    if(p.kind==="road")return p as Cell;
+    if(p.access)return this.cellById(p.access);
+    let best:Cell|null=null,d=Infinity;
+    for(const c of this.streets){
+      if(c.route===1)continue;
+      const delta=dist(p,c);if(delta<d){best=c;d=delta;}
+    }
+    return best;
+  }
+  private connect(a:Cell,b:Cell){
+    if(a===b)return;
+    a.links??=[];b.links??=[];
+    if(!a.links.includes(b.id))a.links.push(b.id);
+    if(!b.links.includes(a.id))b.links.push(a.id);
+  }
+  private road(p:PathPoint,name:string,from?:Cell){
+    const c=this.add(this.blank(p,"r"+(++this.number),"road"));c.name=name;
+    if(from)this.connect(from,c);return c;
+  }
+  private changed(){
+    this.byOrigin.clear();this.roadRevision++;this.worldVersion++;
+  }
+  private layout(){
+    const rng=new RNG(this.seed^0x2a76f5);
+    const a=rng.next()*6.28,b=rng.next()*6.28;
+    const cross=(u:number)=>8.1+2.6*Math.sin(.204*u+a)+1.3*Math.sin(.37*u+b);
+    const express=(u:number)=>-9+1.85*Math.sin(.19*u+b)+.65*Math.cos(.33*u+a);
+    for(const highway of [false,true]){
+      const nodes:Cell[]=[],points:PathPoint[]=[];
+      const height=highway?express:cross;
+      const fn=(u:number)=>this.point(u,height(u));
+      let start=-14,end=24;
+      const dry=(p:PathPoint)=>this.terrainAt(p.x,p.z)==="land";
+      while(start> -27&&dry(fn(start-1)))start--;
+      while(end<27&&dry(fn(end+1)))end++;
+      for(let i=start;i<=end;i++){
+        const p=fn(i);
+        const node=this.blank(p,(highway?"m":"a")+(i-start),"road");
+        node.route=highway?1:0;node.bridge=this.riverDistance(p.x,p.z)<2.7;
+        node.name=highway?(node.bridge?"Meridian Bridge":"Meridian Highway"):(node.bridge?"Willow Bridge":"Willow Avenue");
+        nodes.push(node);
+        for(let k=0;k<(i===end?1:5);k++)points.push(fn(i+k/5));
+      }
+      const r:Route={nodes,points,open:false,highway};
+      if(highway){
+        const j=(u:number)=>({center:u-start,dx:-Math.sin(this.bearing),dz:Math.cos(this.bearing)});
+        r.junction=j(0);r.second=j(19);
+        nodes[-start].name="Meridian Interchange";nodes[19-start].name="Hillside Interchange";
+      }
+      this.routes.push(r);
+    }
+    // The first street and the two bridge approaches share exact junctions.
+    // Distances along each centreline are independent of the terrain mesh.
+    for(const u of [0,19]){
+      const hw=express(u),av=cross(u);
+      const line:PathPoint[]=[];
+      for(let j=-4;j<=3;j++)line.push(this.point(u,hw+j));
+      const steps=Math.ceil((av-hw-3)/1.06);
+      const bend=(rng.next()-.5)*4;
+      for(let j=1;j<=steps;j++){
+        const t=j/steps;
+        line.push(this.point(u+bend*Math.sin(t*Math.PI)**2,hw+3+(av-hw-3)*t));
+      }
+      this.corridors.push(line);
+    }
+  }
+  private avenueEnd(i:number){
+    const line=this.corridors[i],last=line[line.length-1];
+    return this.routes[0].nodes.reduce((a,b)=>dist(a,last)<dist(b,last)?a:b);
+  }
+  reset(seed=crypto.getRandomValues(new Uint32Array(1))[0]){
+    this.clear(seed);this.layout();
+    const line=this.corridors[0];
+    let last:Cell|undefined;
+    for(const p of line.slice(8,-1))last=this.road(p,"Founder Way",last);
+    const center=this.streets[Math.floor(this.streets.length*.47)];
+    for(const side of [-1,1]){
+      let prev=center,dir=this.bearing+(side<0?Math.PI:0)+this.rng.next()*.55-.26;
+      for(let k=0;k<4;k++){
+        dir+=this.rng.next()*.41-.205;
+        const p={x:prev.x+Math.cos(dir)*1.08,z:prev.z+Math.sin(dir)*1.08};
+        if(this.terrainAt(p.x,p.z)!=="land")break;
+        prev=this.road(p,"Orchard Lane",prev);
+      }
+    }
+    const found=(zone:Zone,name:string)=>{
+      const site=this.newLot(zone)!;
+      Object.assign(site,{name,zone,kind:zone==="civic"?"service":"building",service:zone==="civic"?"civic":null,
+        level:2,targetLevel:2,capacity:zone==="habitat"?18:0,jobs:zone==="habitat"?0:10});
+      return site;
+    };
+    const hall=found("civic","Founder Hall"),home=found("habitat","Orchard Court");
+    found("market","Willow Grocer");
+    this.indexPlaces();
+    for(let i=0;i<2;i++)this.spawnNPC("builder",center.x,center.z,home.id,hall.id);
+    this.growPeople();
+    this.changed();this.addEvent("Founder Way opened with homes, a workplace and a grocer","amber");
+  }
+  private openRoutes(built:number){
+    if(!this.routes.length)return;
+    for(const r of this.routes){
+      if(r.open||built<(r.highway?22:6))continue;
+      r.open=true;
+      r.nodes.forEach((c,i)=>{this.add(c);if(i&&!r.highway)this.connect(r.nodes[i-1],c);});
+      if(!r.highway){
+        const line=this.corridors[0];
+        const last=line[line.length-2];
+        this.connect(this.nearestRoad(last)!,this.avenueEnd(0));
+      }else{
+        this.corridors.forEach((line,index)=>{
+          let prev:Cell|undefined;
+          for(const p of line.slice(0,-1)){
+            let c=this.cell(p.x,p.z);
+            if(!c||c.kind!=="road"||c.route===1)c=this.road(p,index?"Hillside Drive":"Founder Way");
+            if(prev)this.connect(prev,c);prev=c;
+          }
+          this.connect(prev!,this.avenueEnd(index));
         });
+        this.buildRamps();
       }
-      this.grid.push(column);
+      this.addEvent(r.highway?"Meridian Highway opened between the two riverbanks":"Willow Avenue opened across the river","sky");
+      this.changed();
     }
   }
-
-  seedSettlement() {
-    const roads = [
-      [GRID_MID - 3, GRID_MID], [GRID_MID - 2, GRID_MID], [GRID_MID - 1, GRID_MID],
-      [GRID_MID, GRID_MID], [GRID_MID + 1, GRID_MID], [GRID_MID + 2, GRID_MID], [GRID_MID + 3, GRID_MID],
-      [GRID_MID, GRID_MID - 2], [GRID_MID, GRID_MID - 1], [GRID_MID, GRID_MID + 1], [GRID_MID, GRID_MID + 2],
-    ];
-    roads.forEach(([x, z]) => {
-      const cell = this.cell(x, z);
-      if (cell && cell.terrain === "land") {
-        cell.kind = "road";
-        cell.name = "Founder Way";
-      }
-    });
-
-    const hall = this.cell(GRID_MID - 1, GRID_MID - 1);
-    if (hall) {
-      Object.assign(hall, {
-        kind: "service", zone: "civic", level: 2, targetLevel: 2, service: "civic",
-        capacity: 0, jobs: 6, residents: 0, name: "Founder Hall",
-      });
+  private buildRamps(){
+    this.ramps=[];
+    const r=this.routes[1];if(!r?.open)return;
+    const junctions=[r.junction,r.second].filter((j):j is Junction=>!!j).sort((a,b)=>a.center-b.center);
+    if(junctions.length<2)return;
+    const axis=(i:number)=>{
+      const p=r.points[i];
+      const d=Math.min(...junctions.map(j=>Math.abs(i-5*j.center)));
+      return {x:p.x,z:p.z,y:.61+(d<23?1.36*(1+Math.cos(Math.PI*d/23)):0),fast:true};
+    };
+    for(const sign of [1,-1]){
+      const [j,k]=sign>0?junctions:[...junctions].reverse();
+      const lane=(i:number)=>{
+        const p=axis(i),a=axis(i-1),b=axis(i+1),f=.51*sign/dist(a,b);
+        return {...p,x:p.x-(b.z-a.z)*f,z:p.z+(b.x-a.x)*f};
+      };
+      const at=(j:Junction,t:number)=>({x:r.nodes[j.center].x+t*j.dx,z:r.nodes[j.center].z+t*j.dz});
+      const left=axis(j.center*5-1),right=axis(j.center*5+1);
+      const side=sign*Math.sign((right.x-left.x)*j.dz-(right.z-left.z)*j.dx);
+      const begin=j.center*5+sign*21,end=k.center*5-sign*21;
+      if((end-begin)*sign<1)continue;
+      const from=this.nearestRoad(at(j,side*2)),to=this.nearestRoad(at(k,side*2));
+      if(!from||!to)continue;
+      const path:PathPoint[]=[];
+      const bend=(a:PathPoint,b:PathPoint,c:PathPoint)=>{
+        for(let m=1;m<=15;m++){
+          const t=m/15,s=1-t;
+          path.push({x:a.x*s*s+2*b.x*s*t+c.x*t*t,z:a.z*s*s+2*b.z*s*t+c.z*t*t,y:(a.y??.55)*s+(c.y??.55)*t,ramp:true});
+        }
+      };
+      bend(from,lane(begin-12*sign),lane(begin));
+      for(let m=begin+sign;m!==end;m+=sign)path.push(lane(m));
+      bend(lane(end),lane(end+12*sign),to);
+      this.ramps.push({from:from.id,to:to.id,path,cost:dist(from,to)*.49});
     }
-    const home = this.cell(GRID_MID + 1, GRID_MID + 1);
-    if (home) {
-      Object.assign(home, {
-        kind: "building", zone: "habitat", level: 2, targetLevel: 2,
-        capacity: 20, jobs: 1, residents: 8, name: "Seed Habitat",
-      });
-    }
-
-    this.spawnNPC("builder", GRID_MID - 1, GRID_MID, hall?.id ?? null, hall?.id ?? null);
-    this.spawnNPC("builder", GRID_MID + 1, GRID_MID, home?.id ?? null, hall?.id ?? null);
-    for (let i = 0; i < 4; i++) this.spawnNPC("resident", GRID_MID + 1, GRID_MID, home?.id ?? null, hall?.id ?? null);
   }
-
-  cell(x: number, z: number) { return this.grid[x]?.[z] ?? null; }
-  cellById(id: string | null) {
-    if (!id) return null;
-    const [x, z] = id.split(":").map(Number);
-    return this.cell(x, z);
-  }
-  neighbors(cell: Cell) {
-    return [this.cell(cell.x + 1, cell.z), this.cell(cell.x - 1, cell.z), this.cell(cell.x, cell.z + 1), this.cell(cell.x, cell.z - 1)].filter(Boolean) as Cell[];
-  }
-  roadCells() {
-    if (this.roadCacheVersion !== this.worldVersion) {
-      this.roadCache = this.grid.flat().filter((cell) => cell.kind === "road");
-      this.roadCacheVersion = this.worldVersion;
-    }
-    return this.roadCache;
-  }
-  isRoadLike(cell: Cell | null) {
-    return Boolean(cell && (cell.kind === "road" || (cell.kind === "construction" && cell.projectType === "road")));
-  }
-  roadDegree(cell: Cell) { return this.neighbors(cell).filter((neighbor) => this.isRoadLike(neighbor)).length; }
-  roadEndpoints(includePlanned = false) {
-    return this.grid.flat().filter((cell) => {
-      const eligible = cell.kind === "road" || (includePlanned && cell.kind === "construction" && cell.projectType === "road");
-      return eligible && this.roadDegree(cell) <= 1;
-    });
-  }
-  developedCells() { return this.grid.flat().filter((cell) => ["building", "service", "park", "construction"].includes(cell.kind)); }
-
-  roadTargetOptions(origin: Cell) {
-    const connected = this.neighbors(origin).filter((neighbor) => this.isRoadLike(neighbor));
-    let directions: Array<[number, number]> = [];
-    if (connected.length === 1) {
-      const dx = origin.x - connected[0].x;
-      const dz = origin.z - connected[0].z;
-      const turns: Array<[number, number]> = (origin.x + origin.z) % 2
-        ? [[-dz, dx], [dz, -dx]]
-        : [[dz, -dx], [-dz, dx]];
-      directions = [[dx, dz], ...turns];
-    } else {
-      directions = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-      directions.sort((a, b) => {
-        const outwardX = origin.x - GRID_MID;
-        const outwardZ = origin.z - GRID_MID;
-        return b[0] * outwardX + b[1] * outwardZ - (a[0] * outwardX + a[1] * outwardZ);
-      });
-    }
-    return directions.map(([dx, dz], order) => ({ cell: this.cell(origin.x + dx, origin.z + dz), dx, dz, order }))
-      .filter((option): option is { cell: Cell; dx: number; dz: number; order: number } => Boolean(option.cell && option.cell.terrain === "land" && option.cell.kind === "empty"));
-  }
-
-  reservedRoadTargets() {
-    const reserved = new Set<string>();
-    this.roadEndpoints(true).forEach((endpoint) => {
-      const target = this.roadTargetOptions(endpoint)[0]?.cell;
-      if (target) reserved.add(target.id);
-    });
-    this.roadCells()
-      .filter((road) => this.roadDegree(road) === 2 && this.roadTargetOptions(road).length > 0)
-      .sort((a, b) => Math.hypot(b.x - GRID_MID, b.z - GRID_MID) - Math.hypot(a.x - GRID_MID, a.z - GRID_MID))
-      .slice(0, 12)
-      .forEach((anchor) => {
-        const target = this.roadTargetOptions(anchor)[0]?.cell;
-        if (target) reserved.add(target.id);
-      });
-    this.grid.flat().filter((cell) => cell.kind === "construction" && cell.projectType === "road").forEach((cell) => reserved.add(cell.id));
-    return reserved;
-  }
-
   addEvent(message: string, tone: CityEvent["tone"] = "mint") {
     this.events.unshift({ id: ++this.eventId, message, tone, cycle: this.cycle });
     this.events = this.events.slice(0, 12);
@@ -438,7 +528,7 @@ export class CityEngine {
       speed: role === "courier" || role === "driver" ? 1.9 : 1.2 + this.rng.next() * 0.35,
       experience: 0,
     };
-    this.npcs.push(npc);
+    this.npcs.push(npc); if(role!=="resident") this.staff.push(npc);
     return npc;
   }
 
@@ -461,53 +551,11 @@ export class CityEngine {
     }
   }
 
-  tick() {
-    this.cycle++;
-    this.minute += 12;
-    if (this.minute >= 1440) { this.minute -= 1440; this.day++; }
-    this.progressWork();
-    this.assignTasks();
-    if (this.cycle % 10 === 0) this.repairTaskNetwork();
-    if (this.cycle % 12 === 0) this.ensureWorkforce();
-    this.updateResidents();
-    this.updatePopulation();
-    if (this.cycle === 1) this.planService("solar");
-    if (this.cycle === 3) this.planService("water");
-    if (this.cycle > 4 && this.cycle % (this.directive === "growth" ? 3 : 5) === 0) this.planNextProject();
-    if (this.cycle % 8 === 0) this.generateRoutineTask();
-    if (this.cycle % 16 === 0) this.checkUpgrades();
-    if (this.cycle % 7 === 0) this.maybeAddRoad();
-    if (this.cycle % 30 === 0 && this.incident.type === "none" && this.rng.next() < 0.22) this.triggerIncident(this.rng.next() > 0.55 ? "medical" : "outage");
-  }
-
-  updatePopulation() {
-    const metrics = this.computeMetrics();
-    const serviceFloor = Math.min(metrics.power, metrics.water);
-    const target = Math.floor(metrics.capacity * (serviceFloor < 45 ? 0.48 : serviceFloor < 75 ? 0.68 : 0.84));
-    if (this.population < target && this.cycle % 2 === 0) this.population += Math.max(1, Math.round((target - this.population) * 0.045));
-    if (this.population > metrics.capacity) this.population = Math.max(metrics.capacity, this.population - 1);
-
-    const homes = this.grid.flat().filter((cell) => cell.kind === "building" && cell.zone === "habitat");
-    let remaining = this.population;
-    homes.forEach((home) => {
-      home.residents = Math.min(home.capacity, remaining);
-      remaining -= home.residents;
-    });
-
-    const residentNPCs = this.npcs.filter((npc) => npc.role === "resident").length;
-    const desired = Math.min(24, Math.max(4, Math.round(this.population / 7)));
-    if (residentNPCs < desired && this.cycle % 3 === 0) {
-      const home = homes.find((cell) => cell.residents > 0) ?? homes[0];
-      const road = home ? this.neighbors(home).find((cell) => cell.kind === "road") : this.cell(GRID_MID, GRID_MID);
-      if (road) this.spawnNPC("resident", road.x, road.z, home?.id ?? null, this.pickWorkplace()?.id ?? null);
-    }
-  }
-
   computeMetrics(): CitySnapshot {
     const activeNPCs = this.npcs.filter((npc) => npc.status !== "idle" && npc.status !== "resting").length;
     const cacheKey = [this.worldVersion, this.population, this.cycle, this.directive, this.paused, this.speed, this.tasks.length, this.npcs.length, activeNPCs, this.incident.type].join("|");
     if (this.metricsCache?.key === cacheKey) return this.metricsCache.value;
-    const cells = this.grid.flat();
+    const cells = this.parcels;
     const homes = cells.filter((cell) => cell.kind === "building" && cell.zone === "habitat");
     const workplaces = cells.filter((cell) => cell.kind === "building" && cell.zone !== "habitat");
     const serviceCells = cells.filter((cell) => cell.kind === "service");
@@ -517,6 +565,7 @@ export class CityEngine {
     const buildings = cells.filter((cell) => cell.kind === "building" || cell.kind === "service").length;
     const roadCount = cells.filter((cell) => cell.kind === "road").length;
     const parkCount = cells.filter((cell) => cell.kind === "park").length;
+    const developedParcels = buildings + parkCount + cells.filter((cell) => cell.kind === "construction" && cell.projectType === "upgrade").length;
     const utilityOutput = (type: "solar" | "water") => serviceCells
       .filter((cell) => cell.service === type)
       .reduce((sum, cell) => sum + SERVICE_CONFIG[type].capacity * (1 + Math.max(0, cell.level - 1) * 0.75), 0);
@@ -548,75 +597,42 @@ export class CityEngine {
       return { type, label: config.label, short: config.short, online: count, planned, unlockPopulation: config.unlockPopulation, coverage, color: config.color };
     });
     const snapshot: CitySnapshot = {
-      population: this.population, capacity, jobs, buildings, services: serviceCells.length,
+      population: this.population, capacity, jobs, buildings, developedParcels, services: serviceCells.length,
       roads: roadCount, npcs: this.npcs.length, activeNPCs,
       queuedTasks: this.tasks.length, happiness, ecology, power, water, safety, health, education,
-      day: this.day, minute: this.minute, cycle: this.cycle, phase: this.phaseName(buildings + parkCount), directive: this.directive,
+      day: this.day, minute: this.minute, cycle: this.cycle, phase: this.phaseName(developedParcels), directive: this.directive,
       paused: this.paused, speed: this.speed, servicesStatus,
     };
     this.metricsCache = { key: cacheKey, value: snapshot };
     return snapshot;
   }
 
-  phaseName(buildings = this.grid.flat().filter((cell) => cell.kind === "building" || cell.kind === "service").length) {
-    if (buildings <= 3) return "Founding settlement";
-    if (buildings <= 8) return "Garden village";
-    if (buildings <= 18) return "Connected district";
-    if (buildings <= 34) return "Living borough";
-    if (buildings <= 75) return "Aurelia city";
-    if (buildings <= 130) return "Regional capital";
-    if (buildings < MAX_CITY_BUILDINGS) return "Growing metropolis";
+  phaseName(parcels = this.parcels.filter((cell) => this.isDevelopedLot(cell)).length) {
+    if (parcels <= 3) return "Founding settlement";
+    if (parcels <= 8) return "Garden village";
+    if (parcels <= 18) return "Connected district";
+    if (parcels <= 34) return "Living borough";
+    if (parcels < DISTRICT_BUILD_START) return "Aurelia city";
+    if (parcels <= 130) return "Regional capital";
+    if (parcels < METROPOLIS_MILESTONE) return "Growing metropolis";
     return "Complete metropolis";
-  }
-
-  planNextProject() {
-    const activeProjects = this.grid.flat().filter((cell) => cell.kind === "construction").length;
-    const builderCount = this.npcs.filter((npc) => npc.role === "builder").length;
-    const projectLimit = Math.min(7, Math.max(3, builderCount + (this.directive === "growth" ? 1 : 0)));
-    if (activeProjects >= projectLimit) return;
-    const metrics = this.computeMetrics();
-    const developedCount = this.grid.flat().filter((cell) => cell.kind === "building" || cell.kind === "service" || cell.kind === "park").length;
-    const needed = this.nextNeededService();
-    if (developedCount >= MAX_CITY_BUILDINGS) {
-      if (needed && this.planService(needed)) return;
-      if (this.cycle % 24 === 0) this.checkUpgrades();
-      return;
-    }
-    if (needed && (this.directive === "services" || activeProjects < 1)) {
-      if (this.planService(needed)) return;
-    }
-    if (this.shouldExpandRoads() && this.maybeAddRoad(true)) return;
-    if (needed && activeProjects < 2) {
-      if (this.planService(needed)) return;
-    }
-
-    const capacityRatio = this.population / Math.max(1, metrics.capacity);
-    if (this.directive === "ecology" && this.cycle % 10 === 0) {
-      if (this.planPark()) return;
-    }
-    if (capacityRatio > 0.63 || metrics.capacity < 24 || this.directive === "growth") {
-      if (this.planBuilding("habitat")) return;
-    } else if (metrics.jobs < this.population * 0.5) {
-      if (this.planBuilding(this.rng.next() > 0.45 ? "market" : "research")) return;
-    } else if (this.rng.next() > 0.72) {
-      if (this.planPark()) return;
-    } else {
-      if (this.planBuilding(this.rng.next() > 0.5 ? "culture" : "habitat")) return;
-    }
-    this.maybeAddRoad(true);
   }
 
   nextNeededService(): ServiceType | null {
     const services = (Object.keys(SERVICE_CONFIG) as ServiceType[]).filter((type) => type !== "civic");
+    const online = new Set<ServiceType>();
+    const planned = new Set<ServiceType>();
+    for (const cell of this.parcels) {
+      if (cell.service) online.add(cell.service);
+      if (cell.projectService) planned.add(cell.projectService);
+    }
     for (const type of services) {
       const config = SERVICE_CONFIG[type];
-      const online = this.grid.flat().some((cell) => cell.service === type);
-      const planned = this.grid.flat().some((cell) => cell.projectService === type);
-      if (this.population >= config.unlockPopulation && !online && !planned) return type;
+      if (this.population >= config.unlockPopulation && !online.has(type) && !planned.has(type)) return type;
     }
     const metrics = this.computeMetrics();
-    const solarPlanned = this.grid.flat().some((cell) => cell.projectService === "solar");
-    const waterPlanned = this.grid.flat().some((cell) => cell.projectService === "water");
+    const solarPlanned = planned.has("solar");
+    const waterPlanned = planned.has("water");
     if ((metrics.power < 76 || metrics.water < 76)) {
       if (metrics.power <= metrics.water && !solarPlanned) return "solar";
       if (!waterPlanned) return "water";
@@ -625,69 +641,7 @@ export class CityEngine {
     return null;
   }
 
-  scoreLot(cell: Cell, preferred: Zone) {
-    const neighbors = this.neighbors(cell);
-    const roadAccess = neighbors.filter((neighbor) => neighbor.kind === "road").length;
-    const nearby = this.grid.flat().filter((other) => Math.abs(other.x - cell.x) + Math.abs(other.z - cell.z) <= 3);
-    const density = nearby.filter((other) => other.kind === "building" || other.kind === "service").length;
-    const green = nearby.filter((other) => other.kind === "park" || other.service === "farm").length;
-    const center = GRID_SIZE * 0.54 - Math.hypot(cell.x - GRID_MID, cell.z - GRID_MID);
-    let score = roadAccess * 14 + center + this.rng.next() * 4 - density * 0.8;
-    if (preferred === "habitat") score += green * 3 - density * 0.2;
-    if (preferred === "market") score += density * 2.1 + roadAccess * 3;
-    if (preferred === "research") score += center * 0.5;
-    if (this.directive === "ecology") score += green * 4 - density;
-    if (this.directive === "growth") score += center * 1.2;
-    return score;
-  }
-
-  openLots() {
-    const reserved = this.reservedRoadTargets();
-    return this.grid.flat().filter((cell) => (
-      cell.terrain === "land" &&
-      cell.kind === "empty" &&
-      !reserved.has(cell.id) &&
-      this.neighbors(cell).some((neighbor) => neighbor.kind === "road")
-    ));
-  }
-
-  pickLot(zone: Zone) {
-    const candidates = this.openLots();
-    if (!candidates.length) return null;
-    return candidates.map((cell) => ({ cell, score: this.scoreLot(cell, zone) })).sort((a, b) => b.score - a.score)[0].cell;
-  }
-
-  planBuilding(zone: Exclude<Zone, "none" | "civic">) {
-    const cell = this.pickLot(zone);
-    if (!cell) return this.maybeAddRoad(true);
-    const level = zone === "habitat" ? 1 + Math.floor(this.rng.next() * 3) : 1 + Math.floor(this.rng.next() * 2);
-    this.prepareProject(cell, "building", zone, null, level, zone === "habitat" ? "New habitat" : `${zone} workplace`);
-    return true;
-  }
-
-  planService(type: ServiceType) {
-    if (type === "civic") return false;
-    const cells = this.grid.flat();
-    const onlineCount = cells.filter((cell) => cell.service === type).length;
-    const planned = cells.some((cell) => cell.projectService === type);
-    const repeatableUtility = type === "solar" || type === "water";
-    if (planned || (!repeatableUtility && onlineCount > 0) || (repeatableUtility && onlineCount >= 24)) return false;
-    const cell = this.pickLot(type === "farm" || type === "recycling" ? "research" : "civic");
-    if (!cell) return this.maybeAddRoad(true);
-    const label = onlineCount ? `${SERVICE_CONFIG[type].label} ${onlineCount + 1}` : SERVICE_CONFIG[type].label;
-    const utilityLevel = repeatableUtility ? clamp(1 + Math.floor(onlineCount / 3), 1, 5) : 1;
-    this.prepareProject(cell, "service", "civic", type, type === "water" ? Math.max(2, utilityLevel) : utilityLevel, label);
-    return true;
-  }
-
-  planPark() {
-    const cell = this.pickLot("habitat");
-    if (!cell) return false;
-    this.prepareProject(cell, "park", "none", null, 1, "Community garden");
-    return true;
-  }
-
-  prepareProject(cell: Cell, projectType: Exclude<ProjectType, null>, zone: Zone, service: ServiceType | null, level: number, label: string) {
+  prepareProject(cell: Cell, projectType: Exclude<ProjectType, null>, zone: Zone, service: ServiceType | null, level: number, label: string, announce = true) {
     cell.kind = "construction";
     cell.projectType = projectType;
     cell.projectZone = zone;
@@ -698,90 +652,7 @@ export class CityEngine {
     const taskType: TaskType = projectType === "road" ? "roadwork" : projectType === "upgrade" ? "upgrade" : "construct";
     const required = projectType === "service" ? 10 : projectType === "road" ? 4 : projectType === "park" ? 5 : 7 + level * 1.4;
     this.queueTask(taskType, `Build ${label}`, cell.x, cell.z, projectType === "service" ? 9 : 7, required);
-    this.addEvent(`${label} approved — builders dispatched`, projectType === "service" ? "sky" : "amber");
-    this.worldVersion++;
-  }
-
-  shouldExpandRoads() {
-    const built = this.grid.flat().filter((cell) => cell.kind === "building" || cell.kind === "service" || cell.kind === "park").length;
-    const roads = this.roadCells().length;
-    const availableLots = this.openLots().length;
-    if (built >= MAX_CITY_BUILDINGS) return false;
-    return availableLots < 16 || roads < Math.max(14, Math.ceil(built * 0.58) + 12);
-  }
-
-  maybeAddRoad(force = false) {
-    if (!force && !this.shouldExpandRoads()) return false;
-    const activeRoadwork = this.grid.flat().filter((cell) => cell.kind === "construction" && cell.projectType === "road").length;
-    if (activeRoadwork >= (this.directive === "growth" ? 2 : 1)) return false;
-
-    const makeCandidates = (origins: Cell[], branch: boolean) => origins.flatMap((origin) => (
-      this.roadTargetOptions(origin).map((option) => {
-        const roadConnections = this.neighbors(option.cell).filter((neighbor) => this.isRoadLike(neighbor)).length;
-        const outward = Math.hypot(option.cell.x - GRID_MID, option.cell.z - GRID_MID);
-        const loopBonus = roadConnections > 1 ? 26 : 0;
-        const straightBonus = branch ? 0 : Math.max(0, 9 - option.order * 5);
-        return {
-          origin,
-          target: option.cell,
-          branch,
-          score: outward * 0.22 + loopBonus + straightBonus + this.rng.next() * 7,
-        };
-      })
-    ));
-
-    const endpointCandidates = makeCandidates(this.roadEndpoints(), false);
-    const branchOrigins = this.roadCells().filter((road) => this.roadDegree(road) === 2 && this.roadTargetOptions(road).length > 0);
-    const branchCandidates = makeCandidates(branchOrigins, true);
-    const useBranch = this.cycle % 28 === 0 && branchCandidates.length > 0;
-    let candidates = useBranch ? branchCandidates : endpointCandidates;
-    if (!candidates.length) candidates = branchCandidates;
-    if (!candidates.length) {
-      const fallbackOrigins = this.roadCells().filter((road) => this.roadDegree(road) < 4);
-      candidates = makeCandidates(fallbackOrigins, true);
-    }
-    const selected = candidates.sort((a, b) => b.score - a.score)[0];
-    if (!selected) return this.planCorridorRetrofit();
-    this.prepareProject(selected.target, "road", "none", null, 0, selected.branch ? "new street branch" : "mobility lane");
-    return true;
-  }
-
-  planCorridorRetrofit() {
-    type RetrofitCandidate = { cell: Cell; score: number };
-    const directions: Array<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-    const candidates: RetrofitCandidate[] = [];
-    this.roadCells().forEach((road) => {
-      directions.forEach(([dx, dz]) => {
-        const barrier = this.cell(road.x + dx, road.z + dz);
-        const beyond = this.cell(road.x + dx * 2, road.z + dz * 2);
-        if (!barrier || !beyond || beyond.terrain !== "land" || beyond.kind !== "empty") return;
-        if (barrier.kind !== "park" && barrier.kind !== "building") return;
-        const outward = Math.hypot(beyond.x - GRID_MID, beyond.z - GRID_MID);
-        const disruption = barrier.kind === "park" ? 0 : 30 + barrier.residents * 0.4 + barrier.level * 3;
-        candidates.push({ cell: barrier, score: outward - disruption + this.rng.next() * 4 });
-      });
-    });
-    const selected = candidates.sort((a, b) => b.score - a.score)[0]?.cell;
-    if (!selected) return false;
-    this.prepareProject(selected, "road", "none", null, 0, "mobility corridor retrofit");
-    this.addEvent("AURA reopened a protected growth corridor before the district could seal itself in", "sky");
-    return true;
-  }
-
-  checkUpgrades() {
-    if (this.tasks.some((task) => ["upgrade", "construct"].includes(task.type) && task.status !== "active")) return;
-    const metrics = this.computeMetrics();
-    if (this.population / Math.max(1, metrics.capacity) < 0.82) return;
-    const candidates = this.grid.flat().filter((cell) => cell.kind === "building" && cell.level < 5);
-    if (!candidates.length) return;
-    const target = candidates.sort((a, b) => b.residents - a.residents)[0];
-    target.kind = "construction";
-    target.projectType = "upgrade";
-    target.projectZone = target.zone;
-    target.targetLevel = target.level + 1;
-    target.progress = 0.06;
-    this.queueTask("upgrade", `Add a level to ${target.name}`, target.x, target.z, 6, 8);
-    this.addEvent(`${target.name} scheduled for an adaptive expansion`, "amber");
+    if (announce) this.addEvent(`${label} approved — builders dispatched`, projectType === "service" ? "sky" : "amber");
     this.worldVersion++;
   }
 
@@ -799,13 +670,14 @@ export class CityEngine {
   assignTasks() {
     const queued = this.tasks.filter((task) => task.status === "queued");
     queued.forEach((task) => {
+      const targetCell = this.cell(task.targetX, task.targetZ);
+      if (task.type === "roadwork" && targetCell && !this.neighbors(targetCell).some((cell) => cell.kind === "road")) return;
       const allowed = taskRoles(task.type);
-      const candidates = this.npcs.filter((npc) => allowed.includes(npc.role) && !npc.taskId && npc.status !== "traveling");
+      const candidates = this.staff.filter((npc) => allowed.includes(npc.role) && !npc.taskId && npc.status !== "traveling");
       if (!candidates.length) return;
       const npc = candidates.sort((a, b) => Math.hypot(a.x - task.targetX, a.z - task.targetZ) - Math.hypot(b.x - task.targetX, b.z - task.targetZ))[0];
-      const start = this.cell(npc.cellX, npc.cellZ) ?? this.nearestRoad(this.cell(Math.round(npc.x), Math.round(npc.z)));
-      const targetCell = this.cell(task.targetX, task.targetZ);
-      const targetRoad = targetCell ? this.neighbors(targetCell).find((cell) => cell.kind === "road") ?? targetCell : null;
+      const start = this.nearestRoad(npc);
+      const targetRoad = targetCell ? this.nearestRoad(targetCell) : null;
       const path = this.findPath(start, targetRoad, targetRoad);
       npc.taskId = task.id;
       npc.taskLabel = task.label;
@@ -820,7 +692,7 @@ export class CityEngine {
   progressWork() {
     this.tasks.slice().forEach((task) => {
       if (!task.assignedTo) return;
-      const npc = this.npcs.find((item) => item.id === task.assignedTo);
+      const npc = this.staff.find((item) => item.id === task.assignedTo);
       if (!npc || npc.status !== "working") return;
       const skill = 0.82 + npc.experience * 0.03;
       task.progress += skill;
@@ -865,16 +737,20 @@ export class CityEngine {
     const service = cell.projectService;
     const zone = cell.projectZone;
     if (project === "road") {
+      const isCrossStreet = cell.name === "Cross street site";
       cell.kind = "road";
       cell.zone = "none";
       cell.service = null;
-      cell.name = "Living street";
+      cell.name = isCrossStreet ? "Cross street" : "Living street";
       cell.level = 0;
       cell.targetLevel = 0;
       cell.capacity = 0;
       cell.jobs = 0;
       cell.residents = 0;
-      this.addEvent("A new walkable lane joined the city network", "sky");
+      if (!isCrossStreet) this.addEvent("A new walkable lane joined the city network", "sky");
+      else if (!this.parcels.some((lot) => lot.kind === "construction" && lot.name === "Cross street site")) {
+        this.addEvent("A cross street opened a shorter route through the city", "sky");
+      }
     } else if (project === "park") {
       cell.kind = "park";
       cell.name = "Community garden";
@@ -895,7 +771,7 @@ export class CityEngine {
       cell.kind = "building";
       cell.zone = zone === "none" ? "habitat" : zone;
       cell.level = Math.max(1, cell.targetLevel);
-      cell.name = wasUpgrade ? cell.name : this.rng.pick(BUILDING_NAMES);
+      cell.name = wasUpgrade ? cell.name : (cell.zone==="market"?"Market":cell.zone==="research"?"Studios":cell.zone==="culture"?"Gallery":this.rng.pick(BUILDING_NAMES))+" "+cell.id.slice(1);
       if (cell.zone === "habitat") {
         cell.capacity = cell.level * 14;
         cell.jobs = Math.max(1, cell.level);
@@ -913,68 +789,20 @@ export class CityEngine {
     this.worldVersion++;
   }
 
-  ensureWorkforce() {
-    const developed = this.grid.flat().filter((cell) => cell.kind === "building" || cell.kind === "service").length;
-    const desiredBuilders = clamp(2 + Math.floor(developed / 28), 2, 8);
-    const builders = this.npcs.filter((npc) => npc.role === "builder").length;
-    if (builders >= desiredBuilders) return;
-    const roads = this.roadCells();
-    const road = roads[Math.floor(this.rng.next() * roads.length)];
-    if (!road) return;
-    this.spawnNPC("builder", road.x, road.z, null, this.cell(GRID_MID - 1, GRID_MID - 1)?.id ?? null);
-    this.addEvent("AURA added a builder crew to prevent the expansion queue from stalling", "amber");
-  }
-
-  repairTaskNetwork() {
-    const taskIds = new Set(this.tasks.map((task) => task.id));
-    this.npcs.forEach((npc) => {
-      if (npc.taskId && !taskIds.has(npc.taskId)) {
-        npc.taskId = null;
-        npc.path = [];
-        npc.status = "idle";
-        npc.taskLabel = "Ready for reassignment";
-      }
-    });
-
-    this.tasks.forEach((task) => {
-      if (!task.assignedTo) return;
-      const npc = this.npcs.find((candidate) => candidate.id === task.assignedTo);
-      const assignmentBroken = !npc || npc.taskId !== task.id;
-      const travelStalled = Boolean(npc && npc.path.length && this.cycle - (task.lastAssignedAt ?? task.createdAt) > 180);
-      if (!assignmentBroken && !travelStalled) return;
-      if (npc) {
-        npc.taskId = null;
-        npc.path = [];
-        npc.status = "idle";
-        npc.taskLabel = "Route recalculation requested";
-      }
-      task.assignedTo = null;
-      task.status = "queued";
-      task.lastAssignedAt = this.cycle;
-    });
-
-    this.grid.flat().filter((cell) => cell.kind === "construction").forEach((cell) => {
-      if (this.tasks.some((task) => task.targetX === cell.x && task.targetZ === cell.z)) return;
-      const type: TaskType = cell.projectType === "road" ? "roadwork" : cell.projectType === "upgrade" ? "upgrade" : "construct";
-      const required = cell.projectType === "service" ? 10 : cell.projectType === "road" ? 4 : cell.projectType === "park" ? 5 : 8;
-      const task = this.queueTask(type, `Resume ${cell.name}`, cell.x, cell.z, 8, required);
-      if (task) task.progress = clamp(cell.progress, 0, 1) * required;
-    });
-  }
-
   spawnServiceStaff(cell: Cell, service: ServiceType) {
+    if(this.npcs.some(n=>n.role===SERVICE_CONFIG[service].staff))return;
     const role = SERVICE_CONFIG[service].staff;
     if (!role) return;
-    const road = this.neighbors(cell).find((neighbor) => neighbor.kind === "road") ?? this.cell(GRID_MID, GRID_MID);
+    const road = this.nearestRoad(cell);
     if (!road) return;
     const count = service === "transit" || service === "clinic" || service === "fire" ? 2 : 1;
     for (let i = 0; i < count; i++) this.spawnNPC(role, road.x, road.z, null, cell.id);
   }
 
   generateRoutineTask() {
-    const services = this.grid.flat().filter((cell) => cell.kind === "service" && cell.service !== "civic");
-    const parks = this.grid.flat().filter((cell) => cell.kind === "park");
-    const buildings = this.grid.flat().filter((cell) => cell.kind === "building");
+    const services = this.parcels.filter((cell) => cell.kind === "service" && cell.service !== "civic");
+    const parks = this.parcels.filter((cell) => cell.kind === "park");
+    const buildings = this.parcels.filter((cell) => cell.kind === "building");
     const options: Array<() => Task | null> = [];
     const solar = services.find((cell) => cell.service === "solar");
     const water = services.find((cell) => cell.service === "water");
@@ -994,7 +822,7 @@ export class CityEngine {
 
   triggerIncident(type: "fire" | "medical" | "outage") {
     if (this.incident.type !== "none") return;
-    const buildings = this.grid.flat().filter((cell) => cell.kind === "building" || (cell.kind === "service" && cell.service !== "civic"));
+    const buildings = this.parcels.filter((cell) => cell.kind === "building" || (cell.kind === "service" && cell.service !== "civic"));
     if (!buildings.length) return;
     const target = this.rng.pick(buildings);
     target.health = Math.max(45, target.health - (type === "fire" ? 38 : 18));
@@ -1020,113 +848,8 @@ export class CityEngine {
     this.worldVersion++;
   }
 
-  updateResidents() {
-    this.npcs.filter((npc) => npc.role === "resident" && !npc.taskId && npc.path.length === 0).forEach((npc) => {
-      if (npc.dwell > 0) { npc.dwell--; npc.status = "resting"; return; }
-      const hour = this.minute / 60;
-      let destination: Cell | null = null;
-      let label = "Walking through the neighborhood";
-      if (hour < 8 || hour >= 20) {
-        destination = this.cellById(npc.homeId);
-        label = "Heading home";
-      } else if (hour < 16) {
-        destination = this.cellById(npc.workplaceId) ?? this.pickWorkplace();
-        label = destination ? `Working at ${destination.name}` : "Looking for local work";
-      } else {
-        const leisure = this.grid.flat().filter((cell) => cell.kind === "park" || cell.service === "farm" || cell.zone === "culture");
-        destination = leisure.length ? this.rng.pick(leisure) : this.cellById(npc.homeId);
-        label = destination ? `Visiting ${destination.name}` : "Exploring Founder Way";
-      }
-      const targetRoad = destination ? this.neighbors(destination).find((cell) => cell.kind === "road") : this.rng.pick(this.roadCells());
-      const start = this.cell(npc.cellX, npc.cellZ);
-      if (start && targetRoad) {
-        npc.path = this.findPath(start, targetRoad, targetRoad);
-        npc.status = npc.path.length ? "traveling" : "resting";
-        npc.taskLabel = label;
-        npc.dwell = 3 + Math.floor(this.rng.next() * 5);
-      }
-    });
-  }
-
-  pickWorkplace() {
-    const workplaces = this.grid.flat().filter((cell) => (cell.kind === "service" || (cell.kind === "building" && cell.zone !== "habitat")) && cell.jobs > 0);
-    return workplaces.length ? this.rng.pick(workplaces) : null;
-  }
-
-  updateNPCMovement(dt: number) {
-    this.npcs.forEach((npc) => {
-      if (!npc.path.length) return;
-      const next = npc.path[0];
-      const dx = next.x - npc.x;
-      const dz = next.z - npc.z;
-      const distance = Math.hypot(dx, dz);
-      const step = npc.speed * dt;
-      if (distance <= step + 0.025) {
-        npc.x = next.x;
-        npc.z = next.z;
-        npc.cellX = next.x;
-        npc.cellZ = next.z;
-        npc.path.shift();
-        if (!npc.path.length) {
-          if (npc.taskId) {
-            npc.status = "working";
-            const task = this.tasks.find((item) => item.id === npc.taskId);
-            if (task) task.status = "active";
-          } else {
-            npc.status = "resting";
-          }
-        }
-      } else {
-        npc.x += (dx / distance) * step;
-        npc.z += (dz / distance) * step;
-      }
-    });
-  }
-
-  nearestRoad(cell: Cell | null) {
-    if (!cell) return null;
-    if (cell.kind === "road") return cell;
-    let nearest: Cell | null = null;
-    let nearestDistance = Infinity;
-    this.roadCells().forEach((road) => {
-      const distance = Math.abs(road.x - cell.x) + Math.abs(road.z - cell.z);
-      if (distance < nearestDistance) {
-        nearest = road;
-        nearestDistance = distance;
-      }
-    });
-    return nearest;
-  }
-
-  findPath(start: Cell | null, end: Cell | null, allowedEnd: Cell | null = null) {
-    if (!start || !end) return [];
-    if (start.id === end.id) return [];
-    const queue: Cell[] = [start];
-    let queueIndex = 0;
-    const previous = new Map<string, Cell | null>([[start.id, null]]);
-    while (queueIndex < queue.length) {
-      const current = queue[queueIndex++];
-      if (current.id === end.id) break;
-      this.neighbors(current).forEach((next) => {
-        const walkable = next.kind === "road" || next.id === allowedEnd?.id || next.id === end.id;
-        if (walkable && !previous.has(next.id)) {
-          previous.set(next.id, current);
-          queue.push(next);
-        }
-      });
-    }
-    if (!previous.has(end.id)) return [];
-    const path: PathPoint[] = [];
-    let current: Cell | null = end;
-    while (current && current.id !== start.id) {
-      path.unshift({ x: current.x, z: current.z });
-      current = previous.get(current.id) ?? null;
-    }
-    return path;
-  }
-
   activeProjects() {
-    return this.grid.flat().filter((cell) => cell.kind === "construction").map((cell) => ({
+    return this.parcels.filter((cell) => cell.kind === "construction").map((cell) => ({
       id: cell.id,
       name: cell.name,
       progress: Math.round(cell.progress * 100),
@@ -1135,76 +858,322 @@ export class CityEngine {
     }));
   }
 
-  serialize() {
-    return JSON.stringify({
-      version: 2, gridSize: GRID_SIZE, seed: this.seed, cycle: this.cycle, day: this.day, minute: this.minute,
-      population: this.population, directive: this.directive, speed: this.speed,
-      grid: this.grid, npcs: this.npcs, events: this.events,
-      eventId: this.eventId, taskId: this.taskId, npcId: this.npcId,
-    });
+  private isDevelopedLot(c:Cell){return c.kind==="building"||c.kind==="park"||c.kind==="service"||c.projectType==="upgrade";}
+  private indexPlaces(){
+    this.homes=this.parcels.filter(c=>c.zone==="habitat"&&c.capacity>0);
+    this.jobs=this.parcels.filter(c=>c.jobs>0&&c.zone!=="habitat");
+    this.shops=this.parcels.filter(c=>c.zone==="market"&&c.kind==="building");
+  }
+  private free(p:PathPoint,margin:number){
+    if(this.terrainAt(p.x,p.z)!=="land"||this.riverDistance(p.x,p.z)<2.8)return false;
+    for(const r of this.routes){
+      if(!r.highway&&r.open)continue;
+      if(r.nodes.some(n=>near(p,n,r.highway?1.58:.9)))return false;
+      for(const j of [r.junction,r.second]){
+        if(!j)continue;
+        const c=r.nodes[j.center],dx=p.x-c.x,dz=p.z-c.z;
+        if(Math.abs(dx*j.dx+dz*j.dz)<2.45&&Math.abs(dx*j.dz-dz*j.dx)<4.5)return false;
+      }
+    }
+    if(!this.routes[1]?.open && this.corridors.some(line=>line.some(n=>near(p,n,.84))))return false;
+    return !this.parcels.some(n=>near(p,n,n.kind==="road"?margin:.98));
+  }
+  private branch(){
+    if(this.streets.length>=910)return false;
+    for(let trial=0;trial<95;trial++){
+      const root=this.rng.pick(this.streets);
+      if(root.route===1||root.bridge||!root.links?.length||root.links.length>=4)continue;
+      const around=this.neighbors(root);
+      const other=around[0];
+      let heading=Math.atan2(root.z-other.z,root.x-other.x)+(around.length===1&&trial%3!==0?0:(this.rng.next()<.5?-1:1)*(1.05+.98*this.rng.next()));
+      if(around.some(c=>Math.cos(heading)*(c.x-root.x)+Math.sin(heading)*(c.z-root.z)>.56*dist(root,c)))continue;
+      const line:PathPoint[]=[];
+      let prev:PathPoint=root,join:Cell|undefined;
+      const bend=this.rng.next()*.37-.185,span=4+Math.floor(this.rng.next()*8);
+      for(let i=0;i<span;i++){
+        const len=1.03+this.rng.next()*.28;
+        const p={x:prev.x+Math.cos(heading)*len,z:prev.z+Math.sin(heading)*len};
+        if(!this.free(p,1.01)){
+          const n=this.nearestRoad(p);
+          if(i>=2&&n&&!n.bridge&&dist(prev,n)>.68&&dist(prev,n)<1.53&&dist(n,p)<.63)join=n;
+          break;
+        }
+        line.push(p);prev=p;heading+=bend+.24*(this.rng.next()-.5);
+      }
+      if(line.length<2)continue;
+      const name=this.rng.pick(["Iris","Juniper","Vale","Laurel","Aspen","Garden","Cypress","Bay","Marina","Saffron"])+" "+this.rng.pick(["Lane","Way","Drive","Crescent","Road"]);
+      let anchor=root;
+      for(const p of line)anchor=this.road(p,name,anchor);
+      if(join)this.connect(anchor,join);
+      this.changed();this.addEvent(name+" opened for development","sky");return true;
+    }
+    return false;
+  }
+  private newLot(zone:Zone):Cell|null{
+    // Sample frontage along actual edges. The normal determines the entrance
+    // and the depth of the lot. No row or column is assigned to a building.
+    let best:{p:PathPoint;anchor:Cell;yaw:number;walk:number;score:number}|undefined;
+    const count=this.streets.length,first=Math.floor(this.rng.next()*count);
+    for(let i=0;i<count;i++){
+      const a=this.streets[(first+i)%count];
+      if(a.bridge||a.route===1)continue;
+      for(const b of this.neighbors(a)){
+        if(b.bridge||b.route===1)continue;
+        const l=dist(a,b);if(l<.4)continue;
+        const nx=(b.z-a.z)/l,nz=(a.x-b.x)/l;
+        const t=.29+this.rng.next()*.42;
+        const depth=.96+this.rng.next()*.21;
+        const p={x:a.x+(b.x-a.x)*t+nx*depth,z:a.z+(b.z-a.z)*t+nz*depth};
+        if(!this.free(p,.91))continue;
+        const score=this.rng.next()*4-.22*dist(p,{x:44,z:44})+(zone==="market"?a.links!.length:0);
+        if(!best||score>best.score)best={p,anchor:t<.5?a:b,yaw:Math.atan2(-nx,-nz),walk:depth*CELL_SIZE-1.3,score};
+      }
+      if(best&&i>=35)break;
+    }
+    if(!best)return null;
+    const c=this.blank(best.p,"p"+(++this.number),"empty");
+    Object.assign(c,{access:best.anchor.id,yaw:best.yaw,walk:best.walk,fit:.87+this.rng.next()*.1});
+    return this.add(c);
+  }
+  private planNextProject(){
+    const m=this.computeMetrics(),n=m.developedParcels;
+    const pending=this.tasks.filter(t=>t.type==="construct").length;
+    if(n+pending>=620||pending>=this.staff.filter(p=>p.role==="builder").length+1)return;
+    const needed=this.nextNeededService();
+    const habitat=this.population>=m.capacity*.61 || this.homes.length<n*(this.directive==="growth" ? .52 : .4);
+    const zone:Zone=needed?"civic":!this.shops.length?"market":n% (this.directive==="ecology"?6:12)===0?"none":habitat?"habitat":this.rng.pick<Zone>(["market","research","culture"]);
+    let lot=this.newLot(zone);
+    if(!lot&&this.branch())lot=this.newLot(zone);
+    if(!lot)return;
+    const level=1+Math.floor(this.rng.next()*(dist(lot,{x:44,z:44})<11?5:3));
+    this.prepareProject(lot,needed?"service":zone==="none"?"park":"building",zone,needed,needed?1:level,
+      needed?SERVICE_CONFIG[needed].label:zone==="none"?"community garden":zone==="market"?"neighborhood shop":zone==="habitat"?"housing":zone+" space");
+  }
+  tick(){
+    this.cycle++;this.minute+=12;
+    if(this.minute>=1440){this.minute-=1440;this.day++;}
+    this.progressWork();
+    const m=this.computeMetrics();
+    this.openRoutes(m.developedParcels);
+    if(this.cycle%9===0){
+      this.indexPlaces();
+      if(this.staff.filter(n=>n.role==="builder").length<Math.min(14,2+Math.floor(m.buildings/11))){
+        const road=this.rng.pick(this.streets.filter(c=>c.route!==1));this.spawnNPC("builder",road.x,road.z);
+      }
+      if(this.streets.length<Math.min(880,m.buildings*1.15+19)&&m.developedParcels<620)this.branch();
+    }
+    if(this.cycle===1||this.cycle% (this.directive==="growth"?3:5)===0)this.planNextProject();
+    if(this.cycle%10===0)this.generateRoutineTask();
+    if(this.cycle%30===0&&this.rng.next()<.16)this.triggerIncident(this.rng.next()>.5?"medical":"outage");
+    this.assignTasks();
+    if(this.cycle%2===0)this.growPeople();
+    this.schedules();
+  }
+  private pathsFrom(origin:Cell,car:boolean){
+    const key=(car?"car":"walk")+origin.id;
+    let prev=this.byOrigin.get(key);if(prev)return prev;
+    prev=new Map<string,string>();
+    const cost=new Map([[origin.id,0]]),queue=[origin];
+    for(let i=0;i<queue.length;i++){
+      const a=queue[i];
+      const relax=(b:Cell,w:number)=>{
+        const d=cost.get(a.id)!+w;
+        if(d+1e-6<(cost.get(b.id)??Infinity)){cost.set(b.id,d);prev!.set(b.id,a.id);queue.push(b);}
+      };
+      for(const b of this.neighbors(a))relax(b,dist(a,b));
+      if(car)for(const ramp of this.ramps)if(ramp.from===a.id)relax(this.sites.get(ramp.to)!,ramp.cost);
+    }
+    if(this.byOrigin.size>100)this.byOrigin.delete(this.byOrigin.keys().next().value!);
+    this.byOrigin.set(key,prev);
+    return prev;
+  }
+  findPath(start:Cell|null,end:Cell|null,_allowed?:Cell|null,car=false):PathPoint[]{
+    if(!start||!end||start===end)return [];
+    const prev=this.pathsFrom(start,car),nodes=[end];
+    while(nodes[0]!==start){
+      const before=this.cellById(prev.get(nodes[0].id));if(!before)return [];
+      nodes.unshift(before);
+    }
+    const path:PathPoint[]=[];
+    for(let i=0;i<nodes.length;i++){
+      const n=nodes[i],a=nodes[i-1]??n,b=nodes[i+1]??n;
+      const ramp=car&&this.ramps.find(r=>r.from===a.id&&r.to===n.id);
+      if(ramp){path.push(...ramp.path);continue;}
+      const spacing=car ? .156 : .33;
+      const f=spacing/Math.max(.1,dist(a,b));
+      path.push({x:n.x-(b.z-a.z)*f,z:n.z+(b.x-a.x)*f,y:n.route===0 ? .64 : .55});
+    }
+    return path;
   }
 
-  restore(raw: string) {
-    const data = JSON.parse(raw);
-    if (![1, 2].includes(data.version) || !Array.isArray(data.grid) || !Array.isArray(data.npcs)) throw new Error("Unsupported city save");
-    this.seed = data.seed;
-    this.rng = new RNG(data.seed + data.cycle);
-    const savedGrid = data.grid as Cell[][];
-    const savedSize = savedGrid.length;
-    const migrationOffset = savedSize === GRID_SIZE ? 0 : Math.floor((GRID_SIZE - savedSize) / 2);
-    const shiftId = (id: string | null) => {
-      if (!id || migrationOffset === 0) return id;
-      const [x, z] = id.split(":").map(Number);
-      return cellId(x + migrationOffset, z + migrationOffset);
-    };
-
-    if (migrationOffset === 0) {
-      this.grid = savedGrid;
-    } else {
-      this.grid = [];
-      this.generateTerrain();
-      savedGrid.forEach((column) => column.forEach((savedCell) => {
-        if (!savedCell || savedCell.kind === "empty") return;
-        const x = savedCell.x + migrationOffset;
-        const z = savedCell.z + migrationOffset;
-        const target = this.cell(x, z);
-        if (!target) return;
-        Object.assign(target, { ...savedCell, id: cellId(x, z), x, z, terrain: "land" as Terrain });
-      }));
+  private growPeople(){
+    const m=this.computeMetrics();
+    if(this.population<m.capacity*.83)this.population+=Math.max(1,Math.round((m.capacity*.83-this.population)*.045));
+    if(!this.homes.length||!this.jobs.length)return;
+    let remaining=this.population;
+    const count=Math.min(this.population,Math.max(8,Math.ceil(this.population/6)),400);
+    const drivers=this.npcs.length-this.staff.length;
+    for(let i=drivers;i<count;i++){
+      const home=this.homes[i%this.homes.length];
+      const options=this.shops.length<2?this.jobs.filter(c=>c.zone!=="market"):this.jobs;
+      const work=options[(i*7+Math.floor(i/3))%options.length]??this.jobs[0];
+      const driver=this.spawnNPC("resident",home.x,home.z,home.id,work.id);
+      this.startLife(driver,i);
     }
-    this.npcs = data.npcs.map((npc: NPC) => ({
-      ...npc,
-      x: npc.x + migrationOffset,
-      z: npc.z + migrationOffset,
-      cellX: npc.cellX + migrationOffset,
-      cellZ: npc.cellZ + migrationOffset,
-      homeId: shiftId(npc.homeId),
-      workplaceId: shiftId(npc.workplaceId),
-      taskId: null,
-      path: [],
-      status: "idle",
-      taskLabel: "Rejoining the restored city",
-    }));
-    this.events = data.events ?? [];
-    this.cycle = data.cycle;
-    this.day = data.day;
-    this.minute = data.minute;
-    this.population = data.population;
-    this.directive = data.directive;
-    this.speed = data.speed ?? 1;
-    this.paused = false;
-    this.tasks = [];
-    this.eventId = data.eventId ?? Math.max(0, ...this.events.map((event: CityEvent) => event.id));
-    this.taskId = data.taskId ?? 0;
-    this.npcId = data.npcId ?? this.npcs.length;
-    this.grid.flat().filter((cell) => cell.kind === "construction").forEach((cell) => {
-      const type: TaskType = cell.projectType === "road" ? "roadwork" : cell.projectType === "upgrade" ? "upgrade" : "construct";
-      this.queueTask(type, `Resume ${cell.name}`, cell.x, cell.z, 8, cell.projectType === "service" ? 10 : 7);
-    });
-    this.incident = { type: "none", cellId: null, label: "No active incident" };
-    this.worldVersion++;
-    this.terrainVersion++;
-    if (migrationOffset) this.addEvent("Saved settlement migrated into Aurelia's expanded regional map", "sky");
-    this.addEvent("Saved city restored; NPC task network rebuilt", "mint");
+    const ratio=Math.min(1,this.population/Math.max(1,m.capacity));
+    for(const h of this.homes){
+      h.residents=Math.min(remaining,Math.max(1,Math.floor(h.capacity*ratio)));remaining-=h.residents;
+    }
+    for(const h of this.homes){const v=Math.min(remaining,h.capacity-h.residents);h.residents+=v;remaining-=v;if(!remaining)break;}
+  }
+  private get now(){return (this.day-1)*1440+this.minute;}
+  private startLife(n:NPC,i:number){
+    const home=this.cellById(n.homeId)??this.homes[i%this.homes.length];
+    const assigned=this.cellById(n.workplaceId);
+    const job=assigned&&this.jobs.includes(assigned)&&(assigned.zone!=="market"||this.shops.length>1)?assigned:
+      this.jobs.find(c=>c.zone!=="market")??this.jobs[i%this.jobs.length];
+    const family="Chen Reyes Patel Silva Kim Ibrahim Ortiz Nguyen Brooks Sato Martin Khan Rossi Park Evans Vega Ford Okafor Lin Lee".split(" ");
+    n.name=FIRST_NAMES[i%20]+" "+family[Math.floor(i/20)%20];
+    if(!home||!job)return;
+    const shops=this.shops.filter(c=>c.id!==job.id);
+    const shop=shops[(i*11)%shops.length];
+    const start=i===0?455:340+(i*67)%370;
+    n.life={place:home.id,stage:"home",start,end:start+450+(i%6)*12,next:this.minute>720?this.now-this.minute+1440+start:Math.max(this.now+i%60,this.now-this.minute+start),
+      shop:shop?.id??"",trips:0,color:i%10,heading:0,height:.55,travel:0,arrived:this.now};
+    n.homeId=home.id;n.workplaceId=job.id;n.status="resting";n.taskLabel="At home · "+home.name;
+    n.x=home.x;n.z=home.z;n.path=[];n.speed=2.35+(i%8)*.11;
+  }
+  private schedules(){
+    for(const n of this.npcs){
+      const life=n.life;
+      if(!life||life.goal||life.next>this.now)continue;
+      if(!life.shop||life.shop===n.workplaceId){
+        const shop=this.shops.find(c=>c.id!==n.workplaceId);
+        if(shop)life.shop=shop.id;
+      }
+      const stage:Stop=life.stage==="home"?"work":life.stage==="work"&&life.shop&&life.shop!==life.place?"shop":"home";
+      const start=this.cellById(life.place),to=this.cellById(stage==="work"?n.workplaceId:stage==="shop"?life.shop:n.homeId);
+      if(!start||!to)continue;
+      const origin=this.nearestRoad(start),end=this.nearestRoad(to);
+      if(!origin||!end)continue;
+      const path=this.findPath(origin,end,null,true);
+      if(!path.length&&origin!==end)continue;
+      const key=origin.id;
+      if((this.arrivalQueue.get(key)??-1)>=this.cycle)continue;
+      this.arrivalQueue.set(key,this.cycle);
+      life.goal=stage;n.status="traveling";life.travel=0;
+      n.taskLabel=(stage==="home"?"Driving home":stage==="work"?"Driving to work":"Driving to shop")+" · "+to.name;
+      // A driveway joins each building entrance to its own street.
+      const driveway=(c:Cell)=>({x:c.x+Math.sin(c.yaw??0)*.37,z:c.z+Math.cos(c.yaw??0)*.37,y:.54});
+      const from=driveway(start);
+      n.x=from.x;n.z=from.z;
+      n.path=path.length?[...path,driveway(to)]:[{x:origin.x,z:origin.z},driveway(to)];
+    }
+  }
+  private arrive(n:NPC){
+    const l=n.life!;
+    l.stage=l.goal!;l.goal=undefined;l.trips++;l.arrived=this.now;
+    l.place=(l.stage==="home"?n.homeId:l.stage==="work"?n.workplaceId:l.shop)!;
+    const destination=this.cellById(l.place)!;
+    n.status=l.stage==="work"?"working":"resting";
+    n.taskLabel=(l.stage==="home"?"At home":l.stage==="work"?"Working":"Shopping")+" · "+destination.name;
+    l.next=l.stage==="home"?this.now-this.minute+l.start+(this.minute>=l.start?1440:0):
+      l.stage==="work"?Math.max(this.now+60,this.now-this.minute+l.end):this.now+36+(l.color%4)*12;
+  }
+  updateNPCMovement(dt:number){
+    if(this.paused)return;
+    this.randomClock+=dt;
+    const traffic=new Map<string,NPC>();
+    for(const n of this.npcs)if(n.life?.goal&&n.path.length)traffic.set(this.trafficKey(n.path[0]),n);
+    for(const n of this.npcs){
+      if(!n.path.length)continue;
+      const l=n.life;
+      let time=dt;
+      while(n.path.length&&time>0){
+        const next=n.path[0],d=dist(n,next);
+        const speed=l?(next.fast?5.35:next.ramp?2.2:n.speed):n.speed;
+        if(l){
+          const ahead=traffic.get(this.trafficKey(next));
+          if(ahead&&ahead!==n&&dist(n,ahead)<.46&&dist(ahead,next)<d)break;
+          if(next.fast&&!n.path[1]?.ramp && n.path[1]?.fast && n.path[2]?.fast && d>.23 && next===n.path[0]){
+            const other=traffic.get(this.trafficKey(n.path[1]));
+            if(other&&other!==n&&dist(n,other)<.48)break;
+          }
+          l.heading=Math.atan2(next.x-n.x,next.z-n.z);
+          l.travel+=Math.min(d,time*speed);
+          l.height+=((next.y??.55)-l.height)*Math.min(1,time*speed/Math.max(.001,d));
+        }
+        if(d>time*speed){n.x+=(next.x-n.x)*time*speed/d;n.z+=(next.z-n.z)*time*speed/d;break;}
+        time-=d/speed;n.x=next.x;n.z=next.z;n.cellX=n.x;n.cellZ=n.z;n.path.shift();
+        if(!n.path.length){
+          if(l)this.arrive(n);
+          else n.status=n.taskId?"working":"idle";
+        }
+      }
+    }
+  }
+  private trafficKey(p:PathPoint){return p.x.toFixed(2)+","+p.z.toFixed(2);}
+  activeDrivers(){return this.npcs.filter(n=>n.life?.goal);}
+  serialize(){
+    return JSON.stringify({version:4,seed:this.seed,cycle:this.cycle,day:this.day,minute:this.minute,population:this.population,
+      directive:this.directive,speed:this.speed,npcs:this.npcs,tasks:this.tasks,incident:this.incident,events:this.events,
+      number:this.number,random:this.rng.seed,eventId:this.eventId,taskId:this.taskId,npcId:this.npcId,
+      regional:this.regional,coast:this.coast,legacy:!!this.oldRiver,parcels:this.parcels,
+      routes:this.routes.map(r=>({...r,nodes:r.open?r.nodes.map(n=>n.id):r.nodes}))});
+  }
+  restore(raw:string){
+    const data=JSON.parse(raw);
+    if(![1,2,3,4].includes(data.version)||!Array.isArray(data.npcs))throw new Error("Unsupported save");
+    this.clear(data.seed);this.regional=!!data.regional;
+    this.layout();
+    if(data.version===4){
+      this.number=data.number;this.coast=data.coast;
+      if(data.legacy)this.oldRiver=legacyRiver(data.seed);
+      for(const parcel of data.parcels)this.add(parcel);
+      this.routes=data.routes.map((r:Route & {nodes:any[]})=>({...r,nodes:r.open?r.nodes.map((id:any)=>this.sites.get(id)):r.nodes}));
+      this.npcs=data.npcs;this.tasks=data.tasks;this.incident=data.incident;
+      this.rng.seed=data.random;
+    }else{
+      this.convert(data.grid);
+      const offset=Math.floor((GRID_SIZE-data.grid.length)/2);
+      this.npcs=data.npcs.map((n:NPC)=>({...n,...(this.regional?oldPoint(n.x+offset,n.z+offset,data.seed):{x:n.x+offset,z:n.z+offset}),taskId:null,path:[],status:"idle"}));
+    }
+    this.staff=this.npcs.filter(n=>n.role!=="resident");
+    this.events=data.events??[];this.cycle=data.cycle;this.minute=data.minute;this.day=data.day;
+    this.population=data.population;this.directive=data.directive;this.speed=data.speed??1;
+    this.eventId=data.eventId??0;this.taskId=data.taskId??0;this.npcId=data.npcId??this.npcs.length;
+    this.indexPlaces();this.buildRamps();this.changed();
+    if(data.version<4){
+      if(!data.shapedCoast)this.coast[3]=0;
+      this.npcs.filter(n=>n.role==="resident").forEach((n,i)=>this.startLife(n,i));
+      for(const c of this.parcels)if(c.kind==="construction")this.queueTask(c.projectType==="upgrade"?"upgrade":"construct","Resume "+c.name,c.x,c.z,7,6);
+      this.addEvent("City streets and resident addresses restored","mint");
+    }
+  }
+  private convert(saved:Cell[][]){
+    const legacy=new LegacyMap(this.seed,this.regional,saved);
+    if(this.regional)this.oldRiver=legacyRiver(this.seed);
+    this.routes=[];this.corridors=[];
+    const old=legacy.grid.flat().filter(c=>c.kind!=="empty");
+    for(const c of old){
+      const pos=this.regional?oldPoint(c.x,c.z,this.seed):{x:c.x,z:c.z};
+      const n=this.add({...c,...pos,route:undefined,links:undefined});
+      if(n.projectType==="road"){n.kind="road";n.links=[];this.streets.push(n);n.projectType=null;}
+    }
+    for(const c of old)if(c.kind==="road"){
+      for(const n of legacy.neighbors(c))if(n.kind==="road")this.connect(this.sites.get(c.id)!,this.sites.get(n.id)!);
+    }
+    for(const r of legacy.routes){
+      if(!r.nodes.every(n=>n.kind==="road"))continue;
+      const nodes=r.nodes.map(n=>this.sites.get(n.id)!);
+      const index=this.routes.length;
+      nodes.forEach((n,i)=>{n.route=index;if(i)this.connect(nodes[i-1],n);});
+      this.routes.push({...r,nodes,points:r.points.map(p=>oldPoint(p.x,p.z,this.seed)),open:true});
+    }
+    for(const n of this.parcels)if(n.kind!=="road"){
+      const a=this.nearestRoad(n);
+      if(a){n.access=a.id;n.yaw=Math.atan2(a.x-n.x,a.z-n.z);n.walk=dist(a,n)*CELL_SIZE-1.35;n.fit=.84;}
+    }
+    this.number=this.parcels.length;
   }
 }

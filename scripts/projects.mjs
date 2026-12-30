@@ -8,7 +8,7 @@ export const projects = [
     alt: "Aurelia’s island city and its planning controls",
     accent: "#b7d7c9",
     summary: "Guide an autonomous island city and follow the people who build it.",
-    description: "Set the city’s growth priorities and watch residents, builders, and service crews turn a small island settlement into a working city. Explore the textured 3D world or use the city atlas to find a specific place.",
+    description: "Set the city’s growth priorities and watch residents, builders, and service crews turn a small island settlement into a working city. In the browser game, each new island grows around winding streets. Follow a driver from home to work, to a shop, and back home.",
     launch: "/apps/aurelia-city/",
     launchLabel: "Play Living City",
     download: "/downloads/aurelia-living-city-debug.apk",
@@ -16,7 +16,8 @@ export const projects = [
     install: "/downloads/INSTALL-AURELIA-ANDROID.txt",
     features: [
       ["Set the growth direction", "Balance housing, infrastructure, and ecology through four growth directives."],
-      ["Explore the settlement", "Orbit the island in 3D, follow a resident, or locate a landmark in the city atlas."],
+      ["Explore the road network", "Find rivers, bridges, and highway interchanges in the city atlas or explore them in 3D."],
+      ["Follow a commute", "Open People and choose Driving to see who is on the road and where they are headed."],
       ["Pick up where you left off", "The web simulation saves to the browser on your device."],
     ],
   },
